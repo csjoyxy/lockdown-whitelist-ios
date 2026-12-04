@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "updated_at_cst": "2026-12-04T19:43:35+08:00",
+  "date": "2026-12-04",
+  "core_rules": 55,
+  "auto_synced_rules": 7141,
+  "total_standalone_rules": 7196,
+  "lpx_bytes": 292085,
+  "sources": {
+    "mvt": {
+      "bundles": 18,
+      "raw_domains": 4980,
+      "raw_ips": 73,
+      "domains": 4927,
+      "ips": 71,
+      "rules": 4998
+    },
+    "scamsniffer": {
+      "lookback_days": 14,
+      "latest_archive": "2026-11-27.json",
+      "raw_domains": 1898,
+      "rules": 1879
+    },
+    "openphish": {
+      "raw_domains": 266,
+      "rules": 264
+    }
+  },
+  "sanitization": {
+    "filtered_out": 11,
+    "dedup_skipped": 35,
+    "parent_collapsed": 30,
+    "capped_dropped": 0
+  }
+}

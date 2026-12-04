@@ -41,7 +41,13 @@
   ```text
   https://raw.githubusercontent.com/csjoyxy/lockdown-whitelist-ios/main/rules/ios_webkit_ioc.list
   ```
-- **特点**：**不修改主配置全局 DNS、0 MitM、0 后台常驻耗电**；精准 `REJECT` 阻断 Coruna / CryptoWaters、DarkSword、Operation Triangulation、**OPTIMJACK（2026-11 Optimizely/Kissmetrics 供应链投毒 `.icu`/`.cc`/`.lol` 漏洞路由集群）**，并在网络层直接阻断 `cdn.optimizely.com`、`scripts.kissmetrics.com`、`cdn.storifyme.com`、`minute.ly`、`polyfill.io` 等高危第三方动态注入脚本源（防止加入白名单的正规大站因第三方营销/A/B 测试脚本被篡改而连坐中招，0 影响主站功能）；内置 RFC 2606 `.invalid` 探针一键自检与安全 DoH 测速。
+- **特点**：**不修改主配置全局 DNS、0 MitM、0 后台常驻耗电**；除人工精选核心规则（Coruna / CryptoWaters、DarkSword、Operation Triangulation、**OPTIMJACK** 与高危第三方动态实验脚本阻断）外，通过 GitHub Actions **每日自动同步更新三大高信誉开源威胁情报**：
+  1. **MVT (`mvt-project/mvt-indicators`)**：官方移动/iOS 漏洞与间谍软件 STIX2 指标库；
+  2. **ScamSniffer (`scamsniffer/scam-database`)**：近 14 天活跃加密钱包盗币与钓鱼域名；
+  3. **OpenPhish (`openphish/public_feed`)**：实时活跃钓鱼网站域名；
+  全部经保留域名白名单清洗、共享多租户后缀降级（`DOMAIN` 精确匹配）、断路器与国内外高频站点**零误杀自动化测试门禁**校验后自动合入 `main`。
+- **Loon 客户端如何自动同步最新规则**：
+  在 Loon 的 **配置 / 外部资源设置** 中开启「自动更新插件 / 外部资源」，或随时点击插件页更新按钮，即可直接拉取最新规则；内置 RFC 2606 `.invalid` 探针一键自检与安全 DoH 测速。
 
 ### 2. 可选插件：iOS 恶意域名拦截安全 DoH（按网络流畅度自由开关）
 - **Loon 插件一键订阅地址**：
@@ -67,22 +73,28 @@ src/
     Views.swift                # 五栏原生 SwiftUI 界面（网站白名单 / 应用白名单 / 网址预检 / 安全体检 / 系统工具）
     AppMain.swift              # 应用入口
     Info.plist                 # 应用包配置 (com.lili.lockdownwhitelist v0.2.1)
-ios_webkit_shield.lpx          # Loon 核心 WebKit 水坑与漏洞链 IOC 零延迟防护插件
+ios_webkit_shield.lpx          # Loon 核心 WebKit 水坑与漏洞链 IOC 零延迟防护插件（每日自动同步情报）
 ios_security_doh.lpx           # Loon 可选 Cloudflare 1.1.1.2 / Quad9 9.9.9.9 安全 DoH 插件
 rules/
-  ios_webkit_ioc.list          # 独立 IOC 规则集（兼容 Loon RULE-SET / Surge / Shadowrocket）
+  core_webkit_ioc.list         # 人工精选核心规则源（Coruna / DarkSword / 三角行动 / OPTIMJACK / 第三方实验脚本源）
+  ios_webkit_ioc.list          # 独立 IOC 规则集（核心规则 + 每日自动同步情报，兼容 Loon RULE-SET / Surge / Shadowrocket）
+  sync_manifest.json           # 每日自动情报同步统计与清洗审计清单
 scripts/
+  sync_threat_intel.py         # 零第三方依赖开源威胁情报同步、多租户降级与防误杀清洗脚本
   verify-lockdown.py           # 打包后 Mach-O ARM64 签名与嵌入权限门禁校验脚本
   webkit_shield_check.js       # Loon 插件内置手动一键自检与安全 DoH 测速脚本
 tests/
-  test_webkit_shield.js        # Loon 插件 #!source SHA-256、IOC 拦截与零误杀自动化测试
+  test_webkit_shield.js        # Loon 插件 #!source SHA-256、Rule Parity、体积上限与国内外站点零误杀自动化测试
 .github/workflows/
   build-tipa.yml               # GitHub Actions 自动编译打包、双门禁测试与 Release 发布流水线
+  sync-threat-intel.yml        # GitHub Actions 每日定时 (14:17 CST) 自动同步开源情报并校验合入流水线
 ```
 
 ## 🧪 本地校验
 
 ```bash
+python3 -m py_compile scripts/sync_threat_intel.py scripts/verify-lockdown.py
+python3 scripts/sync_threat_intel.py
 node tests/test_webkit_shield.js
-python3 -m py_compile scripts/verify-lockdown.py
 ```
+

@@ -42,21 +42,21 @@ function parseLpxSections(content) {
 }
 
 function compileRuleMatchers(ruleLines) {
-  const domainSuffixes = [];
-  const exactDomains = [];
+  const domainSuffixSet = new Set();
+  const exactDomainSet = new Set();
   const urlRegexes = [];
-  const ipCidrs = [];
-  const userAgents = [];
+  const ipCidrs = new Set();
+  const userAgents = new Set();
 
   for (const line of ruleLines) {
     const parts = line.split(",");
     const type = parts[0].trim();
     if (type === "DOMAIN-SUFFIX") {
       assert.strictEqual(parts[2].trim(), "REJECT", `Expected REJECT in: ${line}`);
-      domainSuffixes.push(parts[1].trim().toLowerCase());
+      domainSuffixSet.add(parts[1].trim().toLowerCase());
     } else if (type === "DOMAIN") {
       assert.strictEqual(parts[2].trim(), "REJECT", `Expected REJECT in: ${line}`);
-      exactDomains.push(parts[1].trim().toLowerCase());
+      exactDomainSet.add(parts[1].trim().toLowerCase());
     } else if (type === "URL-REGEX") {
       const action = parts[parts.length - 1].trim();
       assert.strictEqual(action, "REJECT", `Expected REJECT in: ${line}`);
@@ -64,10 +64,10 @@ function compileRuleMatchers(ruleLines) {
       urlRegexes.push(new RegExp(pattern));
     } else if (type === "IP-CIDR") {
       assert.strictEqual(parts[2].trim(), "REJECT", `Expected REJECT in: ${line}`);
-      ipCidrs.push(parts[1].trim());
+      ipCidrs.add(parts[1].trim());
     } else if (type === "USER-AGENT") {
       assert.strictEqual(parts[2].trim(), "REJECT", `Expected REJECT in: ${line}`);
-      userAgents.push(parts[1].trim());
+      userAgents.add(parts[1].trim());
     } else {
       assert.fail(`Unexpected rule type in WebKit shield: ${line}`);
     }
@@ -76,13 +76,17 @@ function compileRuleMatchers(ruleLines) {
   function matchesUrl(testUrl) {
     const u = new URL(testUrl);
     const host = u.hostname.toLowerCase();
-    if (exactDomains.includes(host)) return true;
-    if (domainSuffixes.some((suf) => host === suf || host.endsWith("." + suf))) return true;
+    if (exactDomainSet.has(host)) return true;
+    const labels = host.split(".");
+    for (let i = 0; i < labels.length - 1; i++) {
+      const suf = labels.slice(i).join(".");
+      if (domainSuffixSet.has(suf)) return true;
+    }
     if (urlRegexes.some((re) => re.test(testUrl))) return true;
     return false;
   }
 
-  return { domainSuffixes, exactDomains, urlRegexes, ipCidrs, userAgents, matchesUrl };
+  return { domainSuffixSet, exactDomainSet, urlRegexes, ipCidrs, userAgents, matchesUrl };
 }
 
 async function runTests() {
@@ -102,7 +106,11 @@ async function runTests() {
   console.log("✓ Loon #!source SHA-256 & #!homepage verification passed");
 
   // 2. 校验核心插件不改全局 DNS、不开启 MitM，且脚本指向本仓库
-  const shieldContent = fs.readFileSync(path.join(ROOT, "ios_webkit_shield.lpx"), "utf8");
+  const lpxPath = path.join(ROOT, "ios_webkit_shield.lpx");
+  const lpxBytes = fs.statSync(lpxPath).size;
+  assert(lpxBytes <= 1024 * 1024, `ios_webkit_shield.lpx too large: ${lpxBytes} bytes (> 1 MB)`);
+
+  const shieldContent = fs.readFileSync(lpxPath, "utf8");
   const shield = parseLpxSections(shieldContent);
   assert(!shield.sections.General, "ios_webkit_shield.lpx must NOT override [General] DNS");
   assert(!shield.sections.Mitm, "ios_webkit_shield.lpx must NOT enable [Mitm]");
@@ -126,15 +134,76 @@ async function runTests() {
   assert.strictEqual(wireBuf.readUInt16BE(0), 0x0000, "RFC 8484 DNS ID should be 0");
   assert(wireBuf.includes(Buffer.from("\x05apple\x03com\x00")), "DNS wire query must encode apple.com");
 
-  // 4. 验证恶意水坑 URL 100% 命中拦截 & 正常国内外高频网站 0 误杀
-  const matcher = compileRuleMatchers(shield.sections.Rule);
+  // 4. 规则一致性、体积上限、去重与 sync_manifest.json 门禁校验
   const listLines = fs
     .readFileSync(path.join(ROOT, "rules/ios_webkit_ioc.list"), "utf8")
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter((l) => l && !l.startsWith("#"));
-  const listMatcher = compileRuleMatchers(listLines);
 
+  const pluginRulesWithoutCanary = shield.sections.Rule.filter(
+    (l) => l !== "DOMAIN,canary.webkit-shield.invalid,REJECT"
+  );
+  assert.deepStrictEqual(
+    pluginRulesWithoutCanary,
+    listLines,
+    "Rule mismatch between ios_webkit_shield.lpx and rules/ios_webkit_ioc.list"
+  );
+  assert.strictEqual(
+    new Set(shield.sections.Rule).size,
+    shield.sections.Rule.length,
+    "Duplicate rules found in ios_webkit_shield.lpx"
+  );
+  assert.strictEqual(new Set(listLines).size, listLines.length, "Duplicate rules found in rules/ios_webkit_ioc.list");
+  assert(
+    listLines.length >= 1000 && listLines.length <= 15000,
+    `Rule count ${listLines.length} out of expected [1000, 15000] bounds`
+  );
+
+  const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, "rules/sync_manifest.json"), "utf8"));
+  assert(manifest && manifest.sources && manifest.sources.mvt, "sync_manifest.json missing sources.mvt");
+  assert(
+    manifest.sources.mvt.domains >= 500,
+    `Expected >= 500 MVT synced domains, got ${manifest.sources.mvt.domains}`
+  );
+  console.log(
+    `✓ Rule parity (${listLines.length} rules), ${(lpxBytes / 1024).toFixed(1)} KB size, dedup & sync_manifest.json verified`
+  );
+
+  // 5. 确保禁止拦截的任何保护根域或共享托管平台后缀都未出现在规则目标中
+  const matcher = compileRuleMatchers(shield.sections.Rule);
+  const listMatcher = compileRuleMatchers(listLines);
+  const forbiddenTargets = [
+    "pages.dev",
+    "workers.dev",
+    "github.io",
+    "vercel.app",
+    "netlify.app",
+    "appspot.com",
+    "firebaseio.com",
+    "amazonaws.com",
+    "trycloudflare.com",
+    "duckdns.org",
+    "google.com",
+    "apple.com",
+    "icloud.com",
+    "taobao.com",
+    "qq.com",
+    "baidu.com",
+    "bilibili.com",
+    "alipay.com",
+    "github.com",
+    "cloudflare.com",
+    "quad9.net",
+  ];
+  for (const target of forbiddenTargets) {
+    assert(!matcher.domainSuffixSet.has(target), `Forbidden DOMAIN-SUFFIX target in plugin: ${target}`);
+    assert(!matcher.exactDomainSet.has(target), `Forbidden DOMAIN target in plugin: ${target}`);
+    assert(!listMatcher.domainSuffixSet.has(target), `Forbidden DOMAIN-SUFFIX target in list: ${target}`);
+    assert(!listMatcher.exactDomainSet.has(target), `Forbidden DOMAIN target in list: ${target}`);
+  }
+
+  // 6. 验证恶意水坑 URL（含 MVT 自动同步指标）100% 命中拦截 & 正常国内外高频网站 0 误杀
   const maliciousSamples = [
     "https://mxbc-v2.tjbjdod.cn/static/analytics.html",
     "https://cdn.uacounter.com/stat.html",
@@ -168,6 +237,9 @@ async function runTests() {
     "https://cdn.storifyme.com/widgets/loader.js",
     "https://apv-launcher.minute.ly/api/launcher.js",
     "https://cdn.polyfill.io/v2/polyfill.min.js",
+    // Auto-synced from MVT official indicators
+    "https://0qx9g8ary2fzc5a.xyz/",
+    "https://sahibndn.io/",
   ];
   for (const badUrl of maliciousSamples) {
     assert(matcher.matchesUrl(badUrl), `Plugin failed to block malicious URL: ${badUrl}`);
@@ -177,16 +249,47 @@ async function runTests() {
   const benignSamples = [
     "https://h5.m.taobao.com/mlapp/olist.html",
     "https://h5api.m.taobao.com/h5/mtop.cnwireless.cnlogistices.wap.query/1.0/",
-    "https://www.apple.com/cn/",
+    "https://www.taobao.com/",
+    "https://www.alipay.com/",
+    "https://www.jd.com/",
+    "https://www.baidu.com/",
+    "https://www.zhihu.com/",
+    "https://www.douyin.com/",
+    "https://www.weibo.com/",
+    "https://www.qq.com/",
+    "https://mp.weixin.qq.com/s/abcdefg123456",
     "https://www.bilibili.com/video/BV1xx411c7mD",
+    "https://www.apple.com/cn/",
+    "https://apps.apple.com/cn/app/id1373567447",
+    "https://www.icloud.com/",
+    "https://www.icloud.com.cn/",
+    "https://www.google.com/",
+    "https://sites.google.com/view/hello",
+    "https://docs.google.com/forms/d/123",
+    "https://www.youtube.com/",
+    "https://x.com/",
+    "https://t.me/LoonNews",
     "https://github.com/csjoyxy/lockdown-whitelist-ios",
+    "https://my-site.github.io/",
+    "https://docs.pages.dev/",
+    "https://my-app.vercel.app/",
+    "https://www.cloudflare.com/",
+    "https://dns.quad9.net/dns-query",
+    "https://www.binance.com/",
+    "https://www.okx.com/",
+    "https://metamask.io/",
+    "https://www.ledger.com/",
+    "https://www.paypal.com/",
+    "https://stripe.com/",
+    "https://www.amazon.com/",
+    "https://www.microsoft.com/",
+    "https://www.optimizely.com/insights/",
     "https://gitlab.com/explore",
     "https://zoom.us/download",
     "https://www.bbc.com/news",
-    "https://www.optimizely.com/insights/",
+    "https://www.cnn.com/",
     "https://chatgpt.com/",
     "https://claude.ai/new",
-    "https://mp.weixin.qq.com/s/abcdefg123456",
     "https://example.xyz/index.html",
     "https://abcd1234efgh567.xyz/app",
     "https://cdn.example.com/details/product.html",
@@ -196,10 +299,10 @@ async function runTests() {
     assert(!listMatcher.matchesUrl(goodUrl), `False positive in list on benign URL: ${goodUrl}`);
   }
   console.log(
-    `✓ Malicious exploit kit & supply-chain IOCs blocked (${maliciousSamples.length}/${maliciousSamples.length}) & benign sites untouched (0 false positives)`
+    `✓ Malicious exploit kit & auto-synced IOCs blocked (${maliciousSamples.length}/${maliciousSamples.length}) & benign sites untouched (${benignSamples.length}/${benignSamples.length}, 0 false positives)`
   );
 
-  // 5. 自检脚本模拟运行测试（探针被阻断 + DoH 测速通知）
+  // 7. 自检脚本模拟运行测试（探针被阻断 + DoH 测速通知）
   const posted = [];
   global.$notification = {
     post: (title, subtitle, body) => posted.push({ title, subtitle, body }),
