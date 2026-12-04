@@ -302,13 +302,15 @@ async function runTests() {
     `✓ Malicious exploit kit & auto-synced IOCs blocked (${maliciousSamples.length}/${maliciousSamples.length}) & benign sites untouched (${benignSamples.length}/${benignSamples.length}, 0 false positives)`
   );
 
-  // 7. 自检脚本模拟运行测试（探针被阻断 + DoH 测速通知）
+  // 7. 自检脚本模拟运行测试（毫秒超时、HTTP/2 ALPN、DIRECT 直连、IP 回落与失败原因透出）
   const posted = [];
+  const capturedOpts = [];
   global.$notification = {
     post: (title, subtitle, body) => posted.push({ title, subtitle, body }),
   };
   global.$httpClient = {
     get: (opts, cb) => {
+      capturedOpts.push(opts);
       if (opts.url.includes("canary.webkit-shield.invalid")) {
         cb(new Error("Connection refused by Loon REJECT rule"), null, "");
       } else {
@@ -321,7 +323,53 @@ async function runTests() {
   assert.strictEqual(posted.length, 1);
   assert(posted[0].title.includes("自检通过"));
   assert(posted[0].body.includes("Cloudflare Security"));
-  console.log("✓ Self-check script simulation passed");
+
+  const canaryCalls = capturedOpts.filter((o) => o.url.includes("canary.webkit-shield.invalid"));
+  assert.strictEqual(canaryCalls.length, 1);
+  assert(canaryCalls[0].timeout >= 1000, `Canary timeout must be in ms (>=1000), got ${canaryCalls[0].timeout}`);
+  assert(!canaryCalls[0].node, "Canary probe must NOT bypass Loon rule engine with node=DIRECT");
+
+  const dohCalls = capturedOpts.filter((o) => !o.url.includes("canary.webkit-shield.invalid"));
+  assert.strictEqual(dohCalls.length, 2);
+  for (const call of dohCalls) {
+    assert(call.timeout >= 1000, `DoH timeout must be in ms (>=1000), got ${call.timeout}`);
+    assert.strictEqual(call.alpn, "h2", "DoH probe must request HTTP/2 (alpn=h2) for Quad9 compatibility");
+    assert.strictEqual(call.node, "DIRECT", "DoH probe must bypass proxy nodes with node=DIRECT");
+    assert.strictEqual(call["binary-mode"], true, "DoH probe must set binary-mode=true");
+  }
+
+  // Case B: Hostname DNS blocked on Cloudflare -> IP fallback succeeds; Quad9 both host & IP fail
+  const postedFallback = [];
+  global.$notification = {
+    post: (title, subtitle, body) => postedFallback.push({ title, subtitle, body }),
+  };
+  global.$httpClient = {
+    get: (opts, cb) => {
+      if (opts.url.includes("canary.webkit-shield.invalid")) {
+        cb("Rejected", null, "");
+      } else if (opts.url.includes("security.cloudflare-dns.com")) {
+        cb("DNS lookup failed", null, "");
+      } else if (opts.url.includes("1.1.1.2")) {
+        cb(null, { status: 200 }, new Uint8Array([0, 0]));
+      } else if (opts.url.includes("dns.quad9.net") || opts.url.includes("9.9.9.9")) {
+        cb("TLS handshake timeout", null, "");
+      } else {
+        cb("unexpected", null, "");
+      }
+    },
+  };
+  const resFallback = await checker.runSelfCheck([true]);
+  assert.strictEqual(resFallback.canaryBlocked, true);
+  assert.strictEqual(postedFallback.length, 1);
+  assert(
+    postedFallback[0].body.includes("IP 直连可用"),
+    `Expected IP fallback notice in body: ${postedFallback[0].body}`
+  );
+  assert(
+    postedFallback[0].body.includes("TLS handshake timeout"),
+    `Expected concise error reason in body: ${postedFallback[0].body}`
+  );
+  console.log("✓ Self-check script simulation passed (ms timeout, H2 ALPN, DIRECT, IP fallback)");
 }
 
 runTests().catch((err) => {

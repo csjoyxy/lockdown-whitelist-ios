@@ -11,11 +11,13 @@ const DOH_ENDPOINTS = [
   {
     name: "Cloudflare Security (1.1.1.2)",
     url: `https://security.cloudflare-dns.com/dns-query?dns=${DNS_WIRE_APPLE_A}`,
+    ipUrl: `https://1.1.1.2/dns-query?dns=${DNS_WIRE_APPLE_A}`,
     headers: { Accept: "application/dns-message" },
   },
   {
     name: "Quad9 Malware Block (9.9.9.9)",
     url: `https://dns.quad9.net/dns-query?dns=${DNS_WIRE_APPLE_A}`,
+    ipUrl: `https://9.9.9.9/dns-query?dns=${DNS_WIRE_APPLE_A}`,
     headers: { Accept: "application/dns-message" },
   },
 ];
@@ -41,30 +43,75 @@ function httpGet(opts) {
       resolve({ ok: false, error: "no_http_client", elapsedMs: 0, status: 0 });
       return;
     }
-    $httpClient.get(
-      {
-        url: opts.url,
-        headers: opts.headers || {},
-        timeout: opts.timeout || 4,
-      },
-      (err, resp, data) => {
-        const elapsedMs = Math.max(1, Date.now() - start);
-        const status = resp && (resp.status || resp.statusCode) ? Number(resp.status || resp.statusCode) : 0;
-        if (err) {
-          resolve({ ok: false, error: String(err), elapsedMs, status, data: "" });
-        } else {
-          resolve({ ok: status >= 200 && status < 400, error: "", elapsedMs, status, data: data || "" });
-        }
+    const req = {
+      url: opts.url,
+      headers: opts.headers || {},
+      timeout: typeof opts.timeout === "number" ? opts.timeout : 4000,
+    };
+    if (opts.node) req.node = opts.node;
+    if (opts.alpn) req.alpn = opts.alpn;
+    if (typeof opts["binary-mode"] === "boolean") req["binary-mode"] = opts["binary-mode"];
+
+    $httpClient.get(req, (err, resp, data) => {
+      const elapsedMs = Math.max(1, Date.now() - start);
+      const status = resp && (resp.status || resp.statusCode) ? Number(resp.status || resp.statusCode) : 0;
+      if (err) {
+        resolve({ ok: false, error: String(err).trim(), elapsedMs, status, data: "" });
+      } else {
+        resolve({ ok: status >= 200 && status < 400, error: "", elapsedMs, status, data: data || "" });
       }
-    );
+    });
   });
+}
+
+async function probeDohEndpoint(ep) {
+  const first = await httpGet({
+    url: ep.url,
+    headers: ep.headers,
+    timeout: 4000,
+    node: "DIRECT",
+    alpn: "h2",
+    "binary-mode": true,
+  });
+  if (first.ok) {
+    return { name: ep.name, ok: true, viaIp: false, ms: first.elapsedMs, status: first.status, error: "" };
+  }
+  if (ep.ipUrl) {
+    const second = await httpGet({
+      url: ep.ipUrl,
+      headers: ep.headers,
+      timeout: 3000,
+      node: "DIRECT",
+      alpn: "h2",
+      "binary-mode": true,
+    });
+    if (second.ok) {
+      return { name: ep.name, ok: true, viaIp: true, ms: second.elapsedMs, status: second.status, error: "" };
+    }
+    return {
+      name: ep.name,
+      ok: false,
+      viaIp: true,
+      ms: second.elapsedMs,
+      status: second.status || first.status,
+      error: second.error || first.error,
+    };
+  }
+  return { name: ep.name, ok: false, viaIp: false, ms: first.elapsedMs, status: first.status, error: first.error };
+}
+
+function formatFailureReason(item) {
+  if (item.status > 0) return `HTTP ${item.status}`;
+  const raw = (item.error || "").replace(/\s+/g, " ").trim();
+  if (!raw) return "超时";
+  return raw.length > 36 ? raw.slice(0, 33) + "..." : raw;
 }
 
 async function runSelfCheck(rawArg) {
   const cfg = parseCheckConfig(rawArg);
 
-  // 1. 验证本机 REJECT 规则已拦截无害探针（正常应快速报错拒绝，status === 0 或非 2xx）
-  const canaryRes = await httpGet({ url: CANARY_URL, timeout: 3 });
+  // 1. 验证本机 REJECT 规则已拦截无害探针（正常应快速报错拒绝，status === 0 或非 2xx；不设 DIRECT 以完整经过规则引擎）
+  const canaryRes = await httpGet({ url: CANARY_URL, timeout: 3000 });
   const canaryBlocked = !canaryRes.ok;
 
   const lines = [];
@@ -76,20 +123,19 @@ async function runSelfCheck(rawArg) {
 
   // 2. 可选测试安全 DoH 延迟，帮助决定是否开启 ios_security_doh.lpx
   if (cfg.checkDoh) {
-    const dohResults = await Promise.all(
-      DOH_ENDPOINTS.map(async (ep) => {
-        const r = await httpGet({ url: ep.url, headers: ep.headers, timeout: 4 });
-        return { name: ep.name, ok: r.ok, ms: r.elapsedMs, status: r.status };
-      })
-    );
+    const dohResults = await Promise.all(DOH_ENDPOINTS.map((ep) => probeDohEndpoint(ep)));
 
     const fastOnes = [];
     for (const item of dohResults) {
       if (item.ok) {
-        lines.push(`🌐 ${item.name}: 可用 (${item.ms}ms)`);
-        if (item.ms <= 350) fastOnes.push(item.name);
+        if (item.viaIp) {
+          lines.push(`🌐 ${item.name}: IP 直连可用 (${item.ms}ms，需靠安全DoH插件内置Host绑定)`);
+        } else {
+          lines.push(`🌐 ${item.name}: 可用 (${item.ms}ms)`);
+        }
+        if (item.ms <= 450) fastOnes.push(item.name);
       } else {
-        lines.push(`⏱️ ${item.name}: 当前网络直连超时/受阻`);
+        lines.push(`⏱️ ${item.name}: 直连超时/受阻 (${formatFailureReason(item)}, ${item.ms}ms)`);
       }
     }
 
