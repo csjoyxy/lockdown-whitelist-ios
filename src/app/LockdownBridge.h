@@ -8,7 +8,7 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 
-#define LB_VERSION "0.2.1"
+#define LB_VERSION "0.2.2"
 #ifndef LB_COMMIT
 #define LB_COMMIT "dev"
 #endif
@@ -42,5 +42,11 @@ FOUNDATION_EXPORT NSDictionary<NSString *, id> *LBBridgeDeveloperModeRevealMenu(
 FOUNDATION_EXPORT NSDictionary<NSString *, id> *LBBridgeDeveloperModeArm(void);
 FOUNDATION_EXPORT NSDictionary<NSString *, id> *LBBridgeDeveloperModeDisable(void);
 FOUNDATION_EXPORT void LBBridgeRebootDevice(void);
+
+// Global Default Browser Switcher (CoreServices C SPI + Plugin-Safe TrollStore Support)
+FOUNDATION_EXPORT NSString *LBBridgeCurrentDefaultBrowserBundleID(void);
+FOUNDATION_EXPORT NSArray<NSDictionary<NSString *, id> *> *LBBridgeListInstalledBrowsers(void);
+FOUNDATION_EXPORT NSDictionary<NSString *, id> *LBBridgeSetDefaultBrowser(NSString *bundleIdentifier,
+                                                                          BOOL allowTempUserRegistration);
 
 NS_ASSUME_NONNULL_END

@@ -688,7 +688,7 @@ struct IOCScannerTabView: View {
     }
 }
 
-// MARK: - Tab 5: System Tools (One-Tap Developer Mode & Diagnostics)
+// MARK: - Tab 5: System Tools (Default Browser Switcher, Developer Mode & Diagnostics)
 
 struct DiagnosticsTabView: View {
     @ObservedObject var vm: AppViewModel
@@ -709,9 +709,174 @@ struct DiagnosticsTabView: View {
         return .orange
     }
 
+    private var isSafariCurrentDefault: Bool {
+        vm.currentDefaultBrowserId.lowercased() == "com.apple.mobilesafari"
+    }
+
     var body: some View {
         NavigationView {
             List {
+                Section(
+                    header: Text("全局默认浏览器一键切换（支持 Reynard / JetBrowser / Safari）"),
+                    footer: Text("原理说明：借鉴 JetBrowser 机制，优先通过巨魔 LaunchServices 权限零改写直调核心接口 (_LSSetDefaultWebBrowserWithBundleIdentifierAndVersion + _LSSetSchemeHandler) 接管 http / https；若系统对巨魔 System 应用拦截，将自动启用插件安全回退通道，完整保留 Reynard Helper.appex 等扩展注册后恢复 System 形态。")
+                ) {
+                    HStack(spacing: 12) {
+                        if let img = vm.icon(for: vm.currentDefaultBrowserId) {
+                            Image(uiImage: img)
+                                .resizable()
+                                .frame(width: 38, height: 38)
+                                .cornerRadius(8.5)
+                        } else {
+                            RoundedRectangle(cornerRadius: 8.5)
+                                .fill(Color.accentColor.opacity(0.15))
+                                .frame(width: 38, height: 38)
+                                .overlay(
+                                    Image(systemName: "safari.fill")
+                                        .font(.system(size: 19))
+                                        .foregroundColor(.accentColor)
+                                )
+                        }
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("当前默认：\(vm.friendlyBrowserName(for: vm.currentDefaultBrowserId))")
+                                .font(.system(size: 15, weight: .semibold))
+                                .lineLimit(1)
+                            Text(vm.currentDefaultBrowserId.isEmpty ? "正在读取 LaunchServices 接管状态..." : vm.currentDefaultBrowserId)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                        }
+
+                        Spacer()
+
+                        if vm.isSwitchingDefaultBrowser {
+                            ProgressView()
+                        }
+                    }
+                    .padding(.vertical, 3)
+
+                    if vm.installedBrowsers.isEmpty {
+                        Text("未扫描到可用浏览器，请点击右上角刷新，或先通过巨魔安装 Reynard / JetBrowser。")
+                            .font(.system(size: 13))
+                            .foregroundColor(.secondary)
+                            .padding(.vertical, 4)
+                    } else {
+                        ForEach(vm.installedBrowsers) { browser in
+                            let isActive = vm.currentDefaultBrowserId.lowercased() == browser.bundleId.lowercased()
+                            let isReynard = browser.bundleId.lowercased() == "com.minh-ton.reynard"
+
+                            HStack(spacing: 11) {
+                                if let img = vm.icon(for: browser.bundleId) {
+                                    Image(uiImage: img)
+                                        .resizable()
+                                        .frame(width: 34, height: 34)
+                                        .cornerRadius(8)
+                                } else {
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .fill(Color.secondary.opacity(0.15))
+                                        .frame(width: 34, height: 34)
+                                        .overlay(
+                                            Image(systemName: "globe")
+                                                .foregroundColor(.accentColor)
+                                        )
+                                }
+
+                                VStack(alignment: .leading, spacing: 2.5) {
+                                    HStack(spacing: 5) {
+                                        Text(browser.name)
+                                            .font(.system(size: 14.5, weight: .medium))
+                                            .lineLimit(1)
+                                        if isReynard {
+                                            Text("Gecko")
+                                                .font(.system(size: 10, weight: .semibold))
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1.5)
+                                                .background(Color.blue.opacity(0.16))
+                                                .foregroundColor(.blue)
+                                                .cornerRadius(4)
+                                        }
+                                        if browser.isTrollStoreSystemApp {
+                                            Text("巨魔")
+                                                .font(.system(size: 10, weight: .semibold))
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1.5)
+                                                .background(Color.purple.opacity(0.15))
+                                                .foregroundColor(.purple)
+                                                .cornerRadius(4)
+                                        }
+                                        if browser.pluginCount > 0 {
+                                            Text("含\(browser.pluginCount)扩展")
+                                                .font(.system(size: 10, weight: .medium))
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1.5)
+                                                .background(Color.secondary.opacity(0.15))
+                                                .foregroundColor(.secondary)
+                                                .cornerRadius(4)
+                                        }
+                                    }
+
+                                    Text(browser.bundleId)
+                                        .font(.system(size: 11))
+                                        .foregroundColor(.secondary)
+                                        .lineLimit(1)
+                                }
+
+                                Spacer(minLength: 6)
+
+                                if isActive {
+                                    Text("当前默认")
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 5)
+                                        .background(Color.green.opacity(0.16))
+                                        .foregroundColor(.green)
+                                        .cornerRadius(12)
+                                } else {
+                                    Button {
+                                        vm.switchDefaultBrowser(to: browser.bundleId, displayName: browser.name)
+                                    } label: {
+                                        Text("设为默认")
+                                            .font(.system(size: 12.5, weight: .semibold))
+                                            .padding(.horizontal, 11)
+                                            .padding(.vertical, 6)
+                                            .background(vm.isSwitchingDefaultBrowser ? Color.secondary.opacity(0.2) : Color.accentColor)
+                                            .foregroundColor(vm.isSwitchingDefaultBrowser ? .secondary : .white)
+                                            .cornerRadius(8)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(vm.isSwitchingDefaultBrowser)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+
+                    Button {
+                        vm.openDefaultBrowserTestURL()
+                    } label: {
+                        Label("测试打开网页链接 (example.com 验证接管)", systemImage: "arrow.up.forward.app")
+                            .font(.system(size: 13.5, weight: .medium))
+                    }
+
+                    if !isSafariCurrentDefault && !vm.currentDefaultBrowserId.isEmpty {
+                        Button {
+                            vm.switchDefaultBrowser(to: "com.apple.mobilesafari", displayName: "Safari")
+                        } label: {
+                            Label("一键恢复系统原厂 Safari", systemImage: "arrow.uturn.backward.circle")
+                                .font(.system(size: 13.5, weight: .medium))
+                        }
+                        .disabled(vm.isSwitchingDefaultBrowser)
+                    }
+
+                    if !vm.defaultBrowserLastDiagnostic.isEmpty {
+                        Text(vm.defaultBrowserLastDiagnostic)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(.secondary)
+                            .textSelection(.enabled)
+                            .padding(.vertical, 2)
+                    }
+                }
+
                 Section(
                     header: Text("开发者模式管理（摆脱电脑端爱思助手）"),
                     footer: Text("原理说明：通过巨魔权限直连系统 AppleMobileFileIntegrity (com.apple.amfi.xpc) 与 AMFIShowOverridePath。注意：苹果 iOS 16 原生机制规定，在「全局锁定模式」开启状态下无法首次激活开发者模式；若点击开启时提示受锁定模式限制，可先临时关闭锁定模式 → 在本页一键开启开发者模式 → 再重新开启锁定模式。")

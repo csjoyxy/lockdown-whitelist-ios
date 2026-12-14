@@ -11,6 +11,11 @@ final class AppViewModel: ObservableObject {
     @Published var showDevModeRebootPrompt: Bool = false
     @Published var showManualRebootConfirm: Bool = false
 
+    @Published var currentDefaultBrowserId: String = ""
+    @Published var installedBrowsers: [InstalledBrowserItem] = []
+    @Published var isSwitchingDefaultBrowser: Bool = false
+    @Published var defaultBrowserLastDiagnostic: String = ""
+
     @Published var excludedSites: [ExcludedWebsiteItem] = []
     @Published var safariDBPaths: [String] = []
     @Published var safariAllKeys: [String] = []
@@ -79,6 +84,21 @@ final class AppViewModel: ObservableObject {
         )
     }
 
+    nonisolated private static func parseInstalledBrowsers(_ raw: [[String: Any]]) -> [InstalledBrowserItem] {
+        raw.compactMap { d in
+            guard let bid = d["bundleId"] as? String, !bid.isEmpty else { return nil }
+            return InstalledBrowserItem(
+                bundleId: bid,
+                name: (d["name"] as? String) ?? bid,
+                applicationType: (d["applicationType"] as? String) ?? "User",
+                isWebBrowser: (d["isWebBrowser"] as? NSNumber)?.boolValue ?? false,
+                hasWebBrowserEntitlement: (d["hasWebBrowserEntitlement"] as? NSNumber)?.boolValue ?? false,
+                pluginCount: (d["pluginCount"] as? NSNumber)?.intValue ?? 0,
+                isTrollStoreSystemApp: (d["isTrollStoreSystemApp"] as? NSNumber)?.boolValue ?? false
+            )
+        }
+    }
+
     nonisolated private static func parseAuditSummary(_ dict: [String: Any]) -> SecurityAuditSummary {
         let rawFindings = (dict["findings"] as? [[String: Any]]) ?? []
         let items: [AppAuditFindingItem] = rawFindings.compactMap { row in
@@ -106,6 +126,8 @@ final class AppViewModel: ObservableObject {
         Task.detached(priority: .userInitiated) {
             let sysDict = LBBridgeSystemStatus()
             let devDict = LBBridgeDeveloperModeStatus()
+            let defBrowserId = LBBridgeCurrentDefaultBrowserBundleID()
+            let browserDicts = LBBridgeListInstalledBrowsers()
             let safariDict = LBBridgeSafariListExcludedSites()
             let appDicts = LBBridgeListInstalledApps()
             let iocDict = LBBridgeRunIOCScan()
@@ -125,6 +147,7 @@ final class AppViewModel: ObservableObject {
                 osVersion: (sysDict["osVersion"] as? String) ?? ""
             )
             let parsedDev = Self.parseDevModeStatus(devDict)
+            let parsedBrowsers = Self.parseInstalledBrowsers(browserDicts)
 
             let rawSites = (safariDict["items"] as? [[String: Any]]) ?? []
             let parsedSites: [ExcludedWebsiteItem] = rawSites.compactMap { row in
@@ -173,6 +196,8 @@ final class AppViewModel: ObservableObject {
             await MainActor.run {
                 self.status = parsedStatus
                 self.devMode = parsedDev
+                self.currentDefaultBrowserId = defBrowserId
+                self.installedBrowsers = parsedBrowsers
                 self.excludedSites = parsedSites
                 self.safariDBPaths = dbPaths
                 self.safariAllKeys = allKeys
@@ -528,11 +553,76 @@ final class AppViewModel: ObservableObject {
         }
     }
 
+    // MARK: - Global Default Browser Switcher (Reynard / JetBrowser / Safari)
+
+    func friendlyBrowserName(for bundleId: String) -> String {
+        let lower = bundleId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.isEmpty { return "未检测到" }
+        if lower == "com.minh-ton.reynard" { return "Reynard（Gecko 内核）" }
+        if lower == "com.lili.jetbrowser" { return "JetBrowser" }
+        if lower == "com.apple.mobilesafari" { return "系统原厂 Safari" }
+        if let matched = installedBrowsers.first(where: { $0.bundleId.lowercased() == lower }) {
+            return matched.name
+        }
+        return bundleId
+    }
+
+    func refreshDefaultBrowserState() {
+        Task.detached(priority: .userInitiated) {
+            let defId = LBBridgeCurrentDefaultBrowserBundleID()
+            let browsers = Self.parseInstalledBrowsers(LBBridgeListInstalledBrowsers())
+            await MainActor.run {
+                self.currentDefaultBrowserId = defId
+                self.installedBrowsers = browsers
+            }
+        }
+    }
+
+    func switchDefaultBrowser(to bundleId: String, displayName: String) {
+        guard !isSwitchingDefaultBrowser else { return }
+        isSwitchingDefaultBrowser = true
+
+        Task.detached(priority: .userInitiated) {
+            let res = LBBridgeSetDefaultBrowser(bundleId, true)
+            let ok = (res["ok"] as? NSNumber)?.boolValue ?? false
+            let active = (res["activeBundleId"] as? String) ?? LBBridgeCurrentDefaultBrowserBundleID()
+            let detail = (res["detail"] as? String) ?? ""
+            let notes = (res["notes"] as? String) ?? ""
+            let usedPass2 = (res["usedPass2"] as? NSNumber)?.boolValue ?? false
+            let updatedBrowsers = Self.parseInstalledBrowsers(LBBridgeListInstalledBrowsers())
+
+            await MainActor.run {
+                self.isSwitchingDefaultBrowser = false
+                self.currentDefaultBrowserId = active
+                self.installedBrowsers = updatedBrowsers
+                let passTag = usedPass2 ? "Pass2(插件安全回退)" : "Pass1(零改写直绑)"
+                let activeLabel = active.isEmpty ? "unknown" : active
+                self.defaultBrowserLastDiagnostic = notes.isEmpty
+                    ? "\(passTag) · active=\(activeLabel)"
+                    : "\(passTag) · active=\(activeLabel) · \(notes)"
+                if ok {
+                    self.showToast("✅ \(detail.isEmpty ? "已将「\(displayName)」设为默认浏览器" : detail)")
+                } else {
+                    self.showToast("⚠️ \(detail.isEmpty ? "切换默认浏览器失败" : detail)")
+                }
+            }
+        }
+    }
+
+    func openDefaultBrowserTestURL() {
+        guard let url = URL(string: "https://example.com") else { return }
+        UIApplication.shared.open(url, options: [:])
+    }
+
     func diagnosticReportText() -> String {
         var lines: [String] = []
         lines.append("LockdownBypass v\(LBBridgeVersion()) (\(LBBridgeGitCommit()))")
         lines.append("iOS Version: \(status.osVersion)")
         lines.append("Lockdown Active: \(status.lockdownEnabled) (LDMGlobalDefaults=\(status.ldmGlobalDefaults), WKCaptivePortal=\(status.wkCaptivePortalGlobal))")
+        lines.append("Default Browser: \(currentDefaultBrowserId.isEmpty ? "<unknown>" : currentDefaultBrowserId) (detected=\(installedBrowsers.count))")
+        if !defaultBrowserLastDiagnostic.isEmpty {
+            lines.append("Last Browser Switch: \(defaultBrowserLastDiagnostic)")
+        }
         lines.append("Developer Mode: enabled=\(devMode.enabled), armed=\(devMode.armed), writable=\(devMode.writable), menuVisible=\(devMode.menuVisible), xpc=\(devMode.xpcAvailable)")
         lines.append("Root Helper Probe: \(status.ctlProbe) (exit=\(status.ctlExitCode))")
         lines.append("Safari Manager Class: \(status.safariManagerClass.isEmpty ? "<fallback>" : status.safariManagerClass)")

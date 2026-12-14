@@ -8,7 +8,7 @@
 
 ---
 
-## 🎯 一、巨魔工具：锁定白名单（LockdownBypass v0.2.1 · 五栏全能版）
+## 🎯 一、巨魔工具：锁定白名单（LockdownBypass v0.2.2 · 五栏全能版）
 
 1. **网站白名单（打破 Safari「打不开网站就加不了白名单」的死循环）**：
    - **无需先在 Safari 打开网页**，直接输入域名或粘贴网址（自动对齐 Safari `safari_userVisibleHostWithoutWWWSubdomain` 查询规则并支持一键展开根域名与 `www.` / `m.` 子域），双通道调用 `SafariShared.framework` (`WBSLockdownModePreferenceManager` + `WBSPerSitePreferencesSQLiteStore`) 并持久化写入 AppGroup `PerSitePreferences.db`，点右上角 **「重启 Safari 生效」** 即可满血打开。
@@ -23,8 +23,9 @@
 4. **安全体检（水坑落盘 IOC + 借鉴 `WQGuard` 的巨魔/侧载只读深度审计）**：
    - **在野水坑落盘扫描**：离线检测 Coruna / CryptoWaters (`PLASMAGRID`) 持久化痕迹与 DarkSword (`GHOSTKNIFE`) `/private/var/tmp` 窃密暂存目录。
    - **全机侧载/巨魔应用与容器物理只读审计（免电脑 / 免环回 VPN）**：采用 `O_RDONLY | O_NOFOLLOW` 纯只读解析全机非 App Store 应用的 `Mach-O` 头部与 `LC_CODE_SIGNATURE` 嵌入权限，自动识别二次打包仿冒加密钱包 (`Web3 Drainer`)、`com.apple.private.tcc.allow` 免弹窗隐私越权、重打包注入动态库 (`Dylibs`/`Substrate`/`ElleKit`)、后台常驻+剪贴板读取元组、共享容器越界符号链接及异常「受监管模式 (`IsSupervised`)」篡改。
-5. **系统工具（免电脑 / 免爱思助手一键开启「开发者模式」）**：
-   - 通过巨魔特权直连 `AppleMobileFileIntegrity` (`com.apple.amfi.xpc` + `AMFIShowOverridePath`)，支持**免插电脑一键显示系统「设置 → 隐私与安全性 → 开发者模式」隐藏入口**、**一键预开启（Arm）开发者模式**及可选一键安全重启（重启解锁后直接弹出苹果原生开启确认框）。
+5. **系统工具（全局默认浏览器一键切换 + 免电脑一键「开发者模式」）**：
+   - **全局默认浏览器一键切换（支持 Reynard / JetBrowser / Safari 及任意浏览器）**：借鉴 JetBrowser 方案，无需修改目标浏览器安装包，通过巨魔 LaunchServices 权限优先零改写直调核心接口 (`_LSSetDefaultWebBrowserWithBundleIdentifierAndVersion` + `_LSSetSchemeHandler`) 接管全局 `http` / `https`；针对巨魔 `System` 形态浏览器自动启用插件安全回退通道（完整保留 `Reynard Helper.appex` 等 `_LSBundlePlugins` 扩展注册后恢复 `System` 形态），支持一键实测跳转与一键恢复原厂 Safari。
+   - **免电脑 / 免爱思助手一键开启「开发者模式」**：通过巨魔特权直连 `AppleMobileFileIntegrity` (`com.apple.amfi.xpc` + `AMFIShowOverridePath`)，支持一键显示系统「设置 → 隐私与安全性 → 开发者模式」隐藏入口、一键预开启（Arm）开发者模式及可选一键安全重启（重启解锁后直接弹出苹果原生开启确认框）。
 
 ---
 
@@ -63,16 +64,16 @@
 ```text
 src/
   ldmctl.m                     # 短时按需唤醒的 uid=0 助手（容器扫描、SQLite 原子写入、AMFI 开发者模式 XPC、Mach-O/容器只读审计、IOC 扫描）
-  entitlements-app.plist       # 主程序巨魔权限（persona-mgmt + AppDataContainers + Safari AppGroup + Metal IOKit）
+  entitlements-app.plist       # 主程序巨魔权限（persona-mgmt + LaunchServices 默认浏览器切换 + AppDataContainers + Safari AppGroup + Metal IOKit）
   entitlements-helper.plist    # 助手权限（platform-application + no-sandbox + Safari AppGroup + amfi.developer-mode-control + shutdown）
   app/
-    LockdownBridge.h/.m        # Objective-C 动态运行时桥接（SafariShared + _WKSystemPreferences + LockdownMode + AMFI/Audit 桥接）
-    Models.swift               # 状态、审计与网址预检报告模型
+    LockdownBridge.h/.m        # Objective-C 动态运行时桥接（SafariShared + _WKSystemPreferences + LaunchServices 全局默认浏览器 + AMFI/Audit）
+    Models.swift               # 状态、浏览器列表、审计与网址预检报告模型
     URLSafetyInspector.swift   # 零 WebKit 网址安全预检引擎（双路安全 DoH + 限流跳转追踪 + 静态挂马/钓鱼启发式扫描）
-    AppViewModel.swift         # 域名解析扩展、双通道持久化调度、开发者模式与安全检测状态管理
+    AppViewModel.swift         # 域名解析扩展、双通道持久化调度、默认浏览器切换、开发者模式与安全检测状态管理
     Views.swift                # 五栏原生 SwiftUI 界面（网站白名单 / 应用白名单 / 网址预检 / 安全体检 / 系统工具）
     AppMain.swift              # 应用入口
-    Info.plist                 # 应用包配置 (com.lili.lockdownwhitelist v0.2.1)
+    Info.plist                 # 应用包配置 (com.lili.lockdownwhitelist v0.2.2)
 ios_webkit_shield.lpx          # Loon 核心 WebKit 水坑与漏洞链 IOC 零延迟防护插件（每日自动同步情报）
 ios_security_doh.lpx           # Loon 可选 Cloudflare 1.1.1.2 / Quad9 9.9.9.9 安全 DoH 插件
 rules/

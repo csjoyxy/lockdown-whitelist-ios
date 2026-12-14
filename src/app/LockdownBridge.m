@@ -14,6 +14,7 @@
 #include <time.h>
 #include <sys/sysctl.h>
 #include <sys/wait.h>
+#include <arpa/inet.h>
 #include <unistd.h>
 #include <errno.h>
 
@@ -22,6 +23,31 @@ extern int posix_spawnattr_set_persona_np(const posix_spawnattr_t *, uid_t, uint
 extern int posix_spawnattr_set_persona_uid_np(const posix_spawnattr_t *, uid_t);
 extern int posix_spawnattr_set_persona_gid_np(const posix_spawnattr_t *, uid_t);
 extern char **environ;
+
+typedef void (^LBLSCompletionBlock)(BOOL success, NSError * _Nullable error);
+
+// Pointer-only interface for ARC-safe dynamic CoreServices / MCM SPI dispatch
+@interface LBPrivateLSObject : NSObject
+- (nullable instancetype)initWithURL:(NSURL *)url error:(NSError * _Nullable * _Nullable)error;
+- (nullable id)bundleRecord;
+- (nullable NSString *)bundleIdentifier;
+- (BOOL)isWebBrowser;
+- (BOOL)isEligibleWebBrowser;
+- (nullable instancetype)initWithBundleIdentifier:(NSString *)bundleIdentifier
+                                 allowPlaceholder:(BOOL)allowPlaceholder
+                                            error:(NSError * _Nullable * _Nullable)error;
+- (nullable id)applicationForOpeningResource:(NSURL *)url;
+- (void)_LSClearSchemaCaches;
+- (nullable NSURL *)securePeferencesFileURL;
+- (void)setDefaultWebBrowserToApplicationRecord:(id)record
+                              completionHandler:(nullable LBLSCompletionBlock)completion;
+- (BOOL)registerApplicationDictionary:(NSDictionary *)dict;
++ (nullable instancetype)containerWithIdentifier:(NSString *)identifier
+                               createIfNecessary:(BOOL)create
+                                         existed:(BOOL * _Nullable)existed
+                                           error:(NSError * _Nullable * _Nullable)error;
+- (nullable NSURL *)url;
+@end
 
 NSString *LBBridgeVersion(void) {
     return @LB_VERSION;
@@ -165,10 +191,14 @@ static NSDictionary *LBParseJSONDict(NSString *raw) {
 
 // MARK: - Private Frameworks Dynamic Loading & Safe Invocation
 
+static void *sCoreServicesHandle = NULL;
+
 static void LBEnsurePrivateFrameworksLoaded(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        dlopen("/System/Library/Frameworks/MobileCoreServices.framework/MobileCoreServices", RTLD_NOW);
+        sCoreServicesHandle = dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", RTLD_NOW | RTLD_GLOBAL);
+        dlopen("/System/Library/Frameworks/MobileCoreServices.framework/MobileCoreServices", RTLD_NOW | RTLD_GLOBAL);
+        dlopen("/System/Library/PrivateFrameworks/MobileContainerManager.framework/MobileContainerManager", RTLD_NOW);
         dlopen("/System/Library/Frameworks/WebKit.framework/WebKit", RTLD_NOW);
         dlopen("/System/Library/PrivateFrameworks/LockdownMode.framework/LockdownMode", RTLD_NOW);
         dlopen("/System/Library/PrivateFrameworks/SafariCore.framework/SafariCore", RTLD_NOW);
@@ -936,3 +966,825 @@ void LBBridgeRebootDevice(void) {
     int ec = -1;
     (void)LBBridgeRunCtl(@[@"--reboot"], &ec);
 }
+
+// MARK: - Global Default Browser Switcher (CoreServices C SPI + Plugin-Safe TrollStore Support)
+
+typedef int32_t (*LBLSSetDefaultWebBrowserFn)(CFStringRef _Nullable bundleID, CFStringRef _Nullable version);
+typedef struct {
+    uint8_t opaque[32];
+} LBLSVersionNumber;
+typedef int32_t (*LBLSSetSchemeHandlerFn)(CFStringRef scheme, CFStringRef bundleID, const LBLSVersionNumber *version);
+
+static LBPrivateLSObject * _Nullable LBResolveDefaultWorkspace(void) {
+    LBEnsurePrivateFrameworksLoaded();
+    Class wsCls = NSClassFromString(@"LSApplicationWorkspace");
+    SEL defSel = NSSelectorFromString(@"defaultWorkspace");
+    if (wsCls && [wsCls respondsToSelector:defSel]) {
+        @try {
+            return (LBPrivateLSObject *)((id (*)(id, SEL))objc_msgSend)(wsCls, defSel);
+        } @catch (__unused NSException *ex) {}
+    }
+    return nil;
+}
+
+static void LBClearLocalLaunchServicesSchemaCaches(void) {
+    LBPrivateLSObject *ws = LBResolveDefaultWorkspace();
+    if (ws && [ws respondsToSelector:@selector(_LSClearSchemaCaches)]) {
+        @try {
+            [ws _LSClearSchemaCaches];
+        } @catch (__unused NSException *ex) {}
+    }
+}
+
+static LBPrivateLSObject * _Nullable LBResolveApplicationRecord(NSString *bundleIdentifier, NSMutableArray<NSString *> * _Nullable notes) {
+    LBEnsurePrivateFrameworksLoaded();
+    Class recCls = NSClassFromString(@"LSApplicationRecord");
+    if (!recCls || ![recCls instancesRespondToSelector:@selector(initWithBundleIdentifier:allowPlaceholder:error:)]) {
+        return nil;
+    }
+    @try {
+        NSError *recErr = nil;
+        LBPrivateLSObject *rec = [(LBPrivateLSObject *)[recCls alloc] initWithBundleIdentifier:bundleIdentifier
+                                                                              allowPlaceholder:NO
+                                                                                         error:&recErr];
+        if (!rec && recErr && notes) {
+            [notes addObject:[NSString stringWithFormat:@"recErr=%ld", (long)recErr.code]];
+        }
+        return rec;
+    } @catch (__unused NSException *ex) {
+        return nil;
+    }
+}
+
+NSString *LBBridgeCurrentDefaultBrowserBundleID(void) {
+    LBEnsurePrivateFrameworksLoaded();
+    NSURL *probeURL = [NSURL URLWithString:@"https://example.com"];
+
+    // 1. Primary on iOS 15/16+: LSClaimBinding for https://example.com
+    Class claimCls = NSClassFromString(@"LSClaimBinding");
+    if (claimCls && probeURL && [claimCls instancesRespondToSelector:@selector(initWithURL:error:)]) {
+        @try {
+            NSError *err = nil;
+            LBPrivateLSObject *binding = [(LBPrivateLSObject *)[claimCls alloc] initWithURL:probeURL error:&err];
+            if (binding && [binding respondsToSelector:@selector(bundleRecord)]) {
+                LBPrivateLSObject *rec = (LBPrivateLSObject *)[binding bundleRecord];
+                if (rec && [rec respondsToSelector:@selector(bundleIdentifier)]) {
+                    NSString *bid = [rec bundleIdentifier];
+                    if ([bid isKindOfClass:[NSString class]] && bid.length > 0) {
+                        return bid;
+                    }
+                }
+            }
+        } @catch (__unused NSException *ex) {}
+    }
+
+    // 2. Fallback: LSApplicationWorkspace applicationForOpeningResource:
+    LBPrivateLSObject *ws = LBResolveDefaultWorkspace();
+    if (ws && probeURL && [ws respondsToSelector:@selector(applicationForOpeningResource:)]) {
+        @try {
+            LBPrivateLSObject *proxy = (LBPrivateLSObject *)[ws applicationForOpeningResource:probeURL];
+            if (proxy && [proxy respondsToSelector:@selector(bundleIdentifier)]) {
+                NSString *bid = [proxy bundleIdentifier];
+                if ([bid isKindOfClass:[NSString class]] && bid.length > 0) {
+                    return bid;
+                }
+            }
+        } @catch (__unused NSException *ex) {}
+    }
+
+    return @"";
+}
+
+static NSDictionary * _Nullable LBDumpEmbeddedEntitlementsFromExecutable(NSString *execPath) {
+    if (execPath.length == 0) return nil;
+    NSData *bin = [NSData dataWithContentsOfFile:execPath options:NSDataReadingMappedIfSafe error:nil];
+    if (bin.length < 32) return nil;
+    const uint8_t *bytes = (const uint8_t *)bin.bytes;
+    size_t sliceOff = 0;
+
+    uint32_t firstMagic = 0;
+    memcpy(&firstMagic, bytes, 4);
+    // Support FAT universal binaries (big-endian 0xCAFEBABE -> little-endian read 0xBEBAFECA)
+    if (firstMagic == 0xBEBAFECAU || firstMagic == 0xCAFEBABEU) {
+        if (bin.length < 8) return nil;
+        uint32_t nfatBE = 0;
+        memcpy(&nfatBE, bytes + 4, 4);
+        uint32_t nfat = ntohl(nfatBE);
+        if (nfat > 16) nfat = 16;
+        BOOL foundSlice = NO;
+        size_t firstValidOff = 0;
+        for (uint32_t i = 0; i < nfat; i++) {
+            size_t archOff = 8 + (size_t)i * 20;
+            if (archOff + 20 > bin.length) break;
+            uint32_t cpuBE = 0, offBE = 0;
+            memcpy(&cpuBE, bytes + archOff, 4);
+            memcpy(&offBE, bytes + archOff + 8, 4);
+            uint32_t cpu = ntohl(cpuBE);
+            size_t candOff = (size_t)ntohl(offBE);
+            if (candOff + 32 > bin.length) continue;
+            if (firstValidOff == 0) firstValidOff = candOff;
+            if (cpu == 0x0100000CU) { // CPU_TYPE_ARM64
+                sliceOff = candOff;
+                foundSlice = YES;
+                break;
+            }
+        }
+        if (!foundSlice) {
+            if (firstValidOff == 0) return nil;
+            sliceOff = firstValidOff;
+        }
+    }
+
+    if (sliceOff + 32 > bin.length) return nil;
+    uint32_t magic = 0;
+    uint32_t ncmds = 0;
+    memcpy(&magic, bytes + sliceOff, 4);
+    memcpy(&ncmds, bytes + sliceOff + 16, 4);
+    if (magic != 0xFEEDFACFU) return nil;
+
+    size_t off = sliceOff + 32;
+    for (uint32_t i = 0; i < ncmds; i++) {
+        if (off + 8 > bin.length) break;
+        uint32_t cmd = 0;
+        uint32_t cmdsize = 0;
+        memcpy(&cmd, bytes + off, 4);
+        memcpy(&cmdsize, bytes + off + 4, 4);
+        if (cmdsize < 8) break;
+
+        if (cmd == 0x1DU && off + 16 <= bin.length) {
+            uint32_t csOffRel = 0;
+            uint32_t csSz = 0;
+            memcpy(&csOffRel, bytes + off + 8, 4);
+            memcpy(&csSz, bytes + off + 12, 4);
+            size_t csOff = sliceOff + (size_t)csOffRel;
+            if (csOffRel > 0 && csSz >= 12 && csOff + (size_t)csSz <= bin.length) {
+                uint32_t sbMagicBE = 0;
+                uint32_t sbCountBE = 0;
+                memcpy(&sbMagicBE, bytes + csOff, 4);
+                memcpy(&sbCountBE, bytes + csOff + 8, 4);
+                if (ntohl(sbMagicBE) == 0xFADE0CC0U) {
+                    uint32_t count = ntohl(sbCountBE);
+                    for (uint32_t b = 0; b < count; b++) {
+                        size_t idxOff = csOff + 12 + (size_t)b * 8;
+                        if (idxOff + 8 > bin.length) break;
+                        uint32_t blobRelBE = 0;
+                        memcpy(&blobRelBE, bytes + idxOff + 4, 4);
+                        size_t blobAbs = csOff + (size_t)ntohl(blobRelBE);
+                        if (blobAbs + 8 > bin.length) continue;
+                        uint32_t bMagicBE = 0;
+                        uint32_t bLenBE = 0;
+                        memcpy(&bMagicBE, bytes + blobAbs, 4);
+                        memcpy(&bLenBE, bytes + blobAbs + 4, 4);
+                        uint32_t bLen = ntohl(bLenBE);
+                        if (ntohl(bMagicBE) == 0xFADE7171U && bLen > 8 && blobAbs + bLen <= bin.length) {
+                            NSData *xmlData = [NSData dataWithBytes:bytes + blobAbs + 8 length:bLen - 8];
+                            id plist = [NSPropertyListSerialization propertyListWithData:xmlData
+                                                                                 options:NSPropertyListImmutable
+                                                                                  format:nil
+                                                                                   error:nil];
+                            if ([plist isKindOfClass:[NSDictionary class]]) {
+                                return (NSDictionary *)plist;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        off += cmdsize;
+    }
+    return nil;
+}
+
+static NSString *LBReadSecurePrefsHTTPSHandler(void) {
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
+    Class defCls = NSClassFromString(@"_LSDefaults");
+    SEL sharedSel = NSSelectorFromString(@"sharedInstance");
+    if (defCls && [defCls respondsToSelector:sharedSel]) {
+        @try {
+            LBPrivateLSObject *defs = (LBPrivateLSObject *)((id (*)(id, SEL))objc_msgSend)(defCls, sharedSel);
+            if (defs && [defs respondsToSelector:@selector(securePeferencesFileURL)]) {
+                NSURL *u = [defs securePeferencesFileURL];
+                if (u.path.length > 0) {
+                    [paths addObject:u.path];
+                }
+            }
+        } @catch (__unused NSException *ex) {}
+    }
+    [paths addObject:@"/var/mobile/Library/Preferences/com.apple.LaunchServices/com.apple.launchservices.secure.plist"];
+    [paths addObject:@"/private/var/mobile/Library/Preferences/com.apple.LaunchServices/com.apple.launchservices.secure.plist"];
+
+    for (NSString *p in paths) {
+        NSDictionary *root = [NSDictionary dictionaryWithContentsOfFile:p];
+        if (![root isKindOfClass:[NSDictionary class]]) continue;
+        NSArray *handlers = root[@"LSHandlers"];
+        if (![handlers isKindOfClass:[NSArray class]]) continue;
+        for (NSDictionary *entry in handlers) {
+            if (![entry isKindOfClass:[NSDictionary class]]) continue;
+            NSString *scheme = entry[@"LSHandlerURLScheme"];
+            if ([scheme isKindOfClass:[NSString class]] && [scheme.lowercaseString isEqualToString:@"https"]) {
+                NSString *roleAll = entry[@"LSHandlerRoleAll"] ?: entry[@"LSHandlerRoleViewer"];
+                if ([roleAll isKindOfClass:[NSString class]] && roleAll.length > 0) {
+                    return roleAll;
+                }
+            }
+        }
+        return @"none";
+    }
+    return @"unreadable";
+}
+
+static BOOL LBConstructContainerizationForEntitlements(NSDictionary * _Nullable entitlements, NSString **customContainerOut) {
+    if (![entitlements isKindOfClass:[NSDictionary class]]) return YES;
+    id noContainer = entitlements[@"com.apple.private.security.no-container"];
+    if ([noContainer isKindOfClass:[NSNumber class]] && [(NSNumber *)noContainer boolValue]) {
+        return NO;
+    }
+    id containerReq = entitlements[@"com.apple.private.security.container-required"];
+    if ([containerReq isKindOfClass:[NSNumber class]]) {
+        if (![(NSNumber *)containerReq boolValue]) return NO;
+    } else if ([containerReq isKindOfClass:[NSString class]] && [(NSString *)containerReq length] > 0 && customContainerOut) {
+        *customContainerOut = (NSString *)containerReq;
+    }
+    return YES;
+}
+
+static NSString * _Nullable LBResolveMCMContainerPath(NSString *className, NSString *identifier) {
+    if (className.length == 0 || identifier.length == 0) return nil;
+    Class cls = NSClassFromString(className);
+    if (!cls || ![cls respondsToSelector:@selector(containerWithIdentifier:createIfNecessary:existed:error:)]) {
+        return nil;
+    }
+    @try {
+        NSError *err = nil;
+        LBPrivateLSObject *c = [cls containerWithIdentifier:identifier createIfNecessary:YES existed:NULL error:&err];
+        if (c && [c respondsToSelector:@selector(url)]) {
+            NSURL *u = [c url];
+            if (u.path.length > 0) return u.path;
+        }
+    } @catch (__unused NSException *ex) {}
+    return nil;
+}
+
+static NSDictionary<NSString *, NSString *> *LBConstructGroupContainers(NSDictionary * _Nullable entitlements, BOOL systemGroups) {
+    if (![entitlements isKindOfClass:[NSDictionary class]]) return @{};
+    NSString *key = systemGroups ? @"com.apple.security.system-groups" : @"com.apple.security.application-groups";
+    NSString *mcmClass = systemGroups ? @"MCMSystemDataContainer" : @"MCMSharedDataContainer";
+    id rawGroups = entitlements[key];
+    if (![rawGroups isKindOfClass:[NSArray class]]) return @{};
+
+    NSMutableDictionary<NSString *, NSString *> *out = [NSMutableDictionary dictionary];
+    for (id item in (NSArray *)rawGroups) {
+        if (![item isKindOfClass:[NSString class]]) continue;
+        NSString *gid = (NSString *)item;
+        if (gid.length == 0) continue;
+        NSString *p = LBResolveMCMContainerPath(mcmClass, gid);
+        if (p.length == 0 && !systemGroups) {
+            NSURL *u = [[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:gid];
+            if (u.path.length > 0) p = u.path;
+        }
+        if (p.length > 0) {
+            out[gid] = p;
+        }
+    }
+    return [out copy];
+}
+
+static NSDictionary * _Nullable LBBuildTrollStoreRegistrationDictForBundle(NSString *bundlePath,
+                                                                           NSString *fallbackContainerPath,
+                                                                           NSString *appType,
+                                                                           BOOL markProfileValidated,
+                                                                           NSMutableArray<NSString *> * _Nullable notes,
+                                                                           BOOL * _Nullable pluginFailureOut) {
+    if (pluginFailureOut) *pluginFailureOut = NO;
+    if (bundlePath.length == 0 || appType.length == 0) return nil;
+
+    NSString *stdBundlePath = [bundlePath.stringByResolvingSymlinksInPath stringByStandardizingPath];
+    NSDictionary *infoPlist = [NSDictionary dictionaryWithContentsOfFile:[stdBundlePath stringByAppendingPathComponent:@"Info.plist"]];
+    if (![infoPlist isKindOfClass:[NSDictionary class]]) return nil;
+
+    NSString *appBundleID = infoPlist[@"CFBundleIdentifier"];
+    NSString *execName = infoPlist[@"CFBundleExecutable"];
+    if (![appBundleID isKindOfClass:[NSString class]] || appBundleID.length == 0 ||
+        ![execName isKindOfClass:[NSString class]] || execName.length == 0) {
+        return nil;
+    }
+
+    NSString *execPath = [stdBundlePath stringByAppendingPathComponent:execName];
+    NSDictionary *ents = LBDumpEmbeddedEntitlementsFromExecutable(execPath);
+    if (ents.count == 0) return nil;
+
+    NSString *dataContainerID = appBundleID;
+    BOOL isContainerized = LBConstructContainerizationForEntitlements(ents, &dataContainerID);
+    NSString *containerPath = LBResolveMCMContainerPath(@"MCMAppDataContainer", dataContainerID);
+    if (containerPath.length == 0 && fallbackContainerPath.length > 0) {
+        containerPath = fallbackContainerPath;
+    }
+
+    NSString *homeDir = (isContainerized && containerPath.length > 0) ? containerPath : @"/var/mobile";
+    NSString *tmpDir = (isContainerized && containerPath.length > 0) ? [containerPath stringByAppendingPathComponent:@"tmp"] : @"/var/tmp";
+    NSString *bundleContainerPath = [stdBundlePath stringByDeletingLastPathComponent] ?: @"";
+
+    NSMutableDictionary *dict = [@{
+        @"Entitlements": ents,
+        @"ApplicationType": appType,
+        @"CFBundleIdentifier": appBundleID,
+        @"CodeInfoIdentifier": appBundleID,
+        @"CompatibilityState": @0,
+        @"IsContainerized": @(isContainerized),
+        @"EnvironmentVariables": @{
+            @"CFFIXED_USER_HOME": homeDir,
+            @"HOME": homeDir,
+            @"TMPDIR": tmpDir
+        },
+        @"IsDeletable": @YES,
+        @"Path": stdBundlePath,
+        @"SignerOrganization": @"Apple Inc.",
+        @"SignatureVersion": @132352,
+        @"SignerIdentity": @"Apple iPhone OS Application Signing",
+        @"IsAdHocSigned": @(markProfileValidated ? NO : YES),
+        @"LSInstallType": @1,
+        @"HasMIDBasedSINF": @0,
+        @"MissingSINF": @0,
+        @"FamilyID": @0,
+        @"IsOnDemandInstallCapable": @0
+    } mutableCopy];
+
+    if (containerPath.length > 0) {
+        dict[@"Container"] = containerPath;
+    }
+    if ([bundleContainerPath hasPrefix:@"/var/containers/Bundle/"] ||
+        [bundleContainerPath hasPrefix:@"/private/var/containers/Bundle/"]) {
+        dict[@"BundleContainer"] = bundleContainerPath;
+    }
+    if (markProfileValidated) {
+        dict[@"ProfileValidated"] = @YES;
+    }
+
+    id teamID = ents[@"com.apple.developer.team-identifier"];
+    if ([teamID isKindOfClass:[NSString class]] && [(NSString *)teamID length] > 0) {
+        dict[@"TeamIdentifier"] = teamID;
+    }
+
+    NSDictionary *appGroups = LBConstructGroupContainers(ents, NO);
+    NSDictionary *sysGroups = LBConstructGroupContainers(ents, YES);
+    NSMutableDictionary *allGroups = [NSMutableDictionary dictionary];
+    [allGroups addEntriesFromDictionary:appGroups];
+    [allGroups addEntriesFromDictionary:sysGroups];
+    if (allGroups.count > 0) {
+        if (appGroups.count > 0) dict[@"HasAppGroupContainers"] = @YES;
+        if (sysGroups.count > 0) dict[@"HasSystemGroupContainers"] = @YES;
+        dict[@"GroupContainers"] = [allGroups copy];
+    }
+
+    // Preserve ALL PlugIns/*.appex registrations (critical for Reynard Helper.appex & OpenIn.appex!)
+    NSString *pluginsDir = [stdBundlePath stringByAppendingPathComponent:@"PlugIns"];
+    NSArray<NSString *> *entries = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:pluginsDir error:nil];
+    NSMutableDictionary<NSString *, NSDictionary *> *bundlePlugins = [NSMutableDictionary dictionary];
+    NSInteger expectedAppexCount = 0;
+
+    for (NSString *entryName in entries) {
+        if (![entryName.lowercaseString hasSuffix:@".appex"]) continue;
+        expectedAppexCount++;
+        NSString *pluginPath = [pluginsDir stringByAppendingPathComponent:entryName];
+        NSDictionary *pInfo = [NSDictionary dictionaryWithContentsOfFile:[pluginPath stringByAppendingPathComponent:@"Info.plist"]];
+        NSString *pBid = [pInfo[@"CFBundleIdentifier"] isKindOfClass:[NSString class]] ? pInfo[@"CFBundleIdentifier"] : nil;
+        NSString *pExec = [pInfo[@"CFBundleExecutable"] isKindOfClass:[NSString class]] ? pInfo[@"CFBundleExecutable"] : nil;
+        if (pBid.length == 0 || pExec.length == 0) {
+            if (pluginFailureOut) *pluginFailureOut = YES;
+            return nil;
+        }
+        NSDictionary *pEnts = LBDumpEmbeddedEntitlementsFromExecutable([pluginPath stringByAppendingPathComponent:pExec]);
+        NSString *pContainerID = pBid;
+        BOOL pContainerized = LBConstructContainerizationForEntitlements(pEnts, &pContainerID);
+        NSString *pContainerPath = LBResolveMCMContainerPath(@"MCMPluginKitPluginDataContainer", pContainerID);
+
+        NSMutableDictionary *pDict = [@{
+            @"ApplicationType": @"PluginKitPlugin",
+            @"CFBundleIdentifier": pBid,
+            @"CodeInfoIdentifier": pBid,
+            @"CompatibilityState": @0,
+            @"IsContainerized": @(pContainerized),
+            @"Path": pluginPath,
+            @"PluginOwnerBundleID": appBundleID,
+            @"SignerOrganization": @"Apple Inc.",
+            @"SignatureVersion": @132352,
+            @"SignerIdentity": @"Apple iPhone OS Application Signing",
+            @"IsAdHocSigned": @(markProfileValidated ? NO : YES),
+            @"LSInstallType": @1
+        } mutableCopy];
+        if (markProfileValidated) {
+            pDict[@"ProfileValidated"] = @YES;
+        }
+
+        if (pEnts.count > 0) {
+            pDict[@"Entitlements"] = pEnts;
+            id pTeam = pEnts[@"com.apple.developer.team-identifier"];
+            if ([pTeam isKindOfClass:[NSString class]] && [(NSString *)pTeam length] > 0) {
+                pDict[@"TeamIdentifier"] = pTeam;
+            }
+        }
+        if (pContainerPath.length > 0) {
+            pDict[@"Container"] = pContainerPath;
+            pDict[@"EnvironmentVariables"] = @{
+                @"CFFIXED_USER_HOME": pContainerized ? pContainerPath : @"/var/mobile",
+                @"HOME": pContainerized ? pContainerPath : @"/var/mobile",
+                @"TMPDIR": pContainerized ? [pContainerPath stringByAppendingPathComponent:@"tmp"] : @"/var/tmp"
+            };
+        }
+
+        NSDictionary *pAppGroups = LBConstructGroupContainers(pEnts, NO);
+        NSDictionary *pSysGroups = LBConstructGroupContainers(pEnts, YES);
+        NSMutableDictionary *pAllGroups = [NSMutableDictionary dictionary];
+        [pAllGroups addEntriesFromDictionary:pAppGroups];
+        [pAllGroups addEntriesFromDictionary:pSysGroups];
+        if (pAllGroups.count > 0) {
+            if (pAppGroups.count > 0) pDict[@"HasAppGroupContainers"] = @YES;
+            if (pSysGroups.count > 0) pDict[@"HasSystemGroupContainers"] = @YES;
+            pDict[@"GroupContainers"] = [pAllGroups copy];
+        }
+
+        bundlePlugins[pBid] = [pDict copy];
+    }
+
+    if (expectedAppexCount > 0 && (NSInteger)bundlePlugins.count < expectedAppexCount) {
+        if (pluginFailureOut) *pluginFailureOut = YES;
+        return nil;
+    }
+    dict[@"_LSBundlePlugins"] = [bundlePlugins copy];
+    if (notes && expectedAppexCount > 0) {
+        [notes addObject:[NSString stringWithFormat:@"plugins=%ld", (long)bundlePlugins.count]];
+    }
+    return [dict copy];
+}
+
+static void LBInvokeDefaultBrowserBindings(NSString *bundleIdentifier, NSMutableArray<NSString *> *notes) {
+    LBEnsurePrivateFrameworksLoaded();
+    void *cs = sCoreServicesHandle ?: RTLD_DEFAULT;
+
+    // 1. Direct CoreServices C SPI: _LSSetDefaultWebBrowserWithBundleIdentifierAndVersion
+    LBLSSetDefaultWebBrowserFn setWebFn = (LBLSSetDefaultWebBrowserFn)dlsym(cs, "_LSSetDefaultWebBrowserWithBundleIdentifierAndVersion");
+    if (!setWebFn && cs != RTLD_DEFAULT) {
+        setWebFn = (LBLSSetDefaultWebBrowserFn)dlsym(RTLD_DEFAULT, "_LSSetDefaultWebBrowserWithBundleIdentifierAndVersion");
+    }
+    if (setWebFn) {
+        if ([bundleIdentifier.lowercaseString isEqualToString:@"com.apple.mobilesafari"]) {
+            int32_t clrSt = setWebFn(NULL, NULL);
+            [notes addObject:[NSString stringWithFormat:@"cClr=%d", (int)clrSt]];
+        }
+        int32_t st = setWebFn((__bridge CFStringRef)bundleIdentifier, NULL);
+        [notes addObject:[NSString stringWithFormat:@"cWeb=%d", (int)st]];
+    } else {
+        [notes addObject:@"cWeb=noSym"];
+    }
+
+    // 2. Direct CoreServices C SPI: _LSSetSchemeHandler("http"/"https", bundleID, &kLSVersionNumberNull)
+    LBLSSetSchemeHandlerFn setSchemeFn = (LBLSSetSchemeHandlerFn)dlsym(cs, "_LSSetSchemeHandler");
+    if (!setSchemeFn && cs != RTLD_DEFAULT) {
+        setSchemeFn = (LBLSSetSchemeHandlerFn)dlsym(RTLD_DEFAULT, "_LSSetSchemeHandler");
+    }
+    const LBLSVersionNumber *nullVerSym = (const LBLSVersionNumber *)dlsym(cs, "kLSVersionNumberNull");
+    if (!nullVerSym && cs != RTLD_DEFAULT) {
+        nullVerSym = (const LBLSVersionNumber *)dlsym(RTLD_DEFAULT, "kLSVersionNumberNull");
+    }
+    LBLSVersionNumber zeroVer;
+    memset(&zeroVer, 0, sizeof(zeroVer));
+    const LBLSVersionNumber *verPtr = nullVerSym ?: &zeroVer;
+
+    if (setSchemeFn) {
+        int32_t stHttp = setSchemeFn(CFSTR("http"), (__bridge CFStringRef)bundleIdentifier, verPtr);
+        int32_t stHttps = setSchemeFn(CFSTR("https"), (__bridge CFStringRef)bundleIdentifier, verPtr);
+        [notes addObject:[NSString stringWithFormat:@"cHttp=%d", (int)stHttp]];
+        [notes addObject:[NSString stringWithFormat:@"cHttps=%d", (int)stHttps]];
+    } else {
+        [notes addObject:@"cSch=noSym"];
+    }
+
+    LBClearLocalLaunchServicesSchemaCaches();
+
+    // 3. Record inspection & optional high-level LSApplicationWorkspace call ONLY when isWeb == 1
+    LBPrivateLSObject *rec = LBResolveApplicationRecord(bundleIdentifier, notes);
+    if (!rec) {
+        [notes addObject:@"noRec"];
+        return;
+    }
+    BOOL isWeb = NO;
+    if ([rec respondsToSelector:@selector(isWebBrowser)]) {
+        @try {
+            isWeb = [rec isWebBrowser];
+            [notes addObject:[NSString stringWithFormat:@"isWeb=%d", isWeb ? 1 : 0]];
+        } @catch (__unused NSException *ex) {}
+    }
+    if ([rec respondsToSelector:@selector(isEligibleWebBrowser)]) {
+        @try {
+            [notes addObject:[NSString stringWithFormat:@"elig=%d", [rec isEligibleWebBrowser] ? 1 : 0]];
+        } @catch (__unused NSException *ex) {}
+    }
+
+    LBPrivateLSObject *ws = LBResolveDefaultWorkspace();
+    if (isWeb && ws && [ws respondsToSelector:@selector(setDefaultWebBrowserToApplicationRecord:completionHandler:)]) {
+        @try {
+            NSCondition *cond = [[NSCondition alloc] init];
+            __block BOOL done = NO;
+            __block BOOL webOK = NO;
+            __block NSInteger webErrCode = 0;
+            __block NSString *webErrDom = nil;
+
+            [ws setDefaultWebBrowserToApplicationRecord:rec
+                                      completionHandler:^(BOOL success, NSError * _Nullable error) {
+                [cond lock];
+                webOK = success;
+                if (error) {
+                    webErrCode = error.code;
+                    webErrDom = [error.domain copy];
+                }
+                done = YES;
+                [cond signal];
+                [cond unlock];
+            }];
+
+            [cond lock];
+            NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:2.5];
+            while (!done && [cond waitUntilDate:deadline]) {}
+            BOOL finished = done;
+            BOOL okSnap = webOK;
+            NSInteger codeSnap = webErrCode;
+            NSString *domSnap = webErrDom;
+            [cond unlock];
+
+            if (!finished) {
+                [notes addObject:@"setWeb=timeout"];
+            } else if (okSnap) {
+                [notes addObject:@"setWeb=OK"];
+            } else if (domSnap.length > 0) {
+                [notes addObject:[NSString stringWithFormat:@"setWeb=%@(%ld)", domSnap, (long)codeSnap]];
+            } else {
+                [notes addObject:@"setWeb=NO"];
+            }
+        } @catch (NSException *ex) {
+            [notes addObject:[NSString stringWithFormat:@"setWeb=ex(%@)", ex.name ?: @"unknown"]];
+        }
+    }
+}
+
+static NSInteger LBBrowserPriorityRank(NSString *bundleIdLower) {
+    if ([bundleIdLower isEqualToString:@"com.minh-ton.reynard"]) return 0;
+    if ([bundleIdLower isEqualToString:@"com.lili.jetbrowser"]) return 1;
+    if ([bundleIdLower isEqualToString:@"com.apple.mobilesafari"]) return 2;
+    NSSet<NSString *> *wellKnown = [NSSet setWithArray:@[
+        @"com.google.chrome.ios",
+        @"com.microsoft.msedge",
+        @"org.mozilla.ios.firefox",
+        @"com.brave.ios.browser",
+        @"com.opera.operatouch",
+        @"com.duckduckgo.mobile.ios",
+        @"com.alookbrowser.alook",
+        @"com.quark.browser",
+        @"com.vivaldi.vivaldi",
+        @"com.browser.orion",
+        @"com.kagi.kagimacos.orion",
+        @"com.ucweb.iphone.lowversion"
+    ]];
+    if ([wellKnown containsObject:bundleIdLower]) return 3;
+    return 10;
+}
+
+NSArray<NSDictionary<NSString *, id> *> *LBBridgeListInstalledBrowsers(void) {
+    LBEnsurePrivateFrameworksLoaded();
+    LBPrivateLSObject *ws = LBResolveDefaultWorkspace();
+    id proxies = ws ? LBSafeInvoke0(ws, @"allInstalledApplications") : nil;
+    if (![proxies isKindOfClass:[NSArray class]]) return @[];
+
+    NSMutableDictionary<NSString *, NSDictionary<NSString *, id> *> *found = [NSMutableDictionary dictionary];
+    NSFileManager *fm = [NSFileManager defaultManager];
+
+    for (id proxy in (NSArray *)proxies) {
+        id bidObj = LBSafeInvoke0(proxy, @"applicationIdentifier") ?: LBSafeInvoke0(proxy, @"bundleIdentifier");
+        if (![bidObj isKindOfClass:[NSString class]]) continue;
+        NSString *bid = (NSString *)bidObj;
+        NSString *bidLower = bid.lowercaseString;
+        if (bid.length == 0 || [bidLower isEqualToString:@"com.lili.lockdownwhitelist"]) continue;
+        if ([bidLower hasPrefix:@"com.apple."] && ![bidLower isEqualToString:@"com.apple.mobilesafari"]) continue;
+
+        NSString *bundlePath = @"";
+        id bURL = LBSafeInvoke0(proxy, @"bundleURL");
+        if ([bURL isKindOfClass:[NSURL class]]) {
+            bundlePath = [[(NSURL *)bURL path] stringByResolvingSymlinksInPath] ?: @"";
+        }
+        NSDictionary *infoPlist = bundlePath.length > 0
+            ? [NSDictionary dictionaryWithContentsOfFile:[bundlePath stringByAppendingPathComponent:@"Info.plist"]]
+            : nil;
+
+        BOOL claimsHTTP = NO;
+        BOOL claimsHTTPS = NO;
+        id urlTypes = [infoPlist isKindOfClass:[NSDictionary class]] ? infoPlist[@"CFBundleURLTypes"] : nil;
+        if ([urlTypes isKindOfClass:[NSArray class]]) {
+            for (id entry in (NSArray *)urlTypes) {
+                if (![entry isKindOfClass:[NSDictionary class]]) continue;
+                id schemes = entry[@"CFBundleURLSchemes"];
+                if (![schemes isKindOfClass:[NSArray class]]) continue;
+                for (id sc in (NSArray *)schemes) {
+                    if (![sc isKindOfClass:[NSString class]]) continue;
+                    NSString *sl = [(NSString *)sc lowercaseString];
+                    if ([sl isEqualToString:@"http"]) claimsHTTP = YES;
+                    if ([sl isEqualToString:@"https"]) claimsHTTPS = YES;
+                }
+            }
+        }
+
+        BOOL isWeb = NO;
+        BOOL isElig = NO;
+        LBPrivateLSObject *rec = LBResolveApplicationRecord(bid, nil);
+        if (rec) {
+            if ([rec respondsToSelector:@selector(isWebBrowser)]) {
+                @try { isWeb = [rec isWebBrowser]; } @catch (__unused NSException *ex) {}
+            }
+            if ([rec respondsToSelector:@selector(isEligibleWebBrowser)]) {
+                @try { isElig = [rec isEligibleWebBrowser]; } @catch (__unused NSException *ex) {}
+            }
+        }
+
+        NSInteger rank = LBBrowserPriorityRank(bidLower);
+        BOOL isCandidate = (rank <= 3) || isWeb || isElig || (claimsHTTP && claimsHTTPS);
+        if (!isCandidate) continue;
+
+        id nameObj = LBSafeInvoke0(proxy, @"localizedName") ?: LBSafeInvoke0(proxy, @"itemName");
+        NSString *name = ([nameObj isKindOfClass:[NSString class]] && [(NSString *)nameObj length] > 0)
+            ? (NSString *)nameObj
+            : bid;
+        id typeObj = LBSafeInvoke0(proxy, @"applicationType");
+        NSString *appType = [typeObj isKindOfClass:[NSString class]] ? (NSString *)typeObj : @"User";
+
+        BOOL hasWebEnt = [bidLower isEqualToString:@"com.apple.mobilesafari"];
+        if (!hasWebEnt && bundlePath.length > 0 && [infoPlist isKindOfClass:[NSDictionary class]]) {
+            NSString *execName = infoPlist[@"CFBundleExecutable"];
+            if ([execName isKindOfClass:[NSString class]] && execName.length > 0) {
+                NSDictionary *ents = LBDumpEmbeddedEntitlementsFromExecutable([bundlePath stringByAppendingPathComponent:execName]);
+                if ([ents[@"com.apple.developer.web-browser"] isKindOfClass:[NSNumber class]] &&
+                    [ents[@"com.apple.developer.web-browser"] boolValue]) {
+                    hasWebEnt = YES;
+                }
+            }
+        }
+
+        NSInteger pluginCount = 0;
+        if (bundlePath.length > 0) {
+            NSArray<NSString *> *pEntries = [fm contentsOfDirectoryAtPath:[bundlePath stringByAppendingPathComponent:@"PlugIns"] error:nil];
+            for (NSString *pe in pEntries) {
+                if ([pe.lowercaseString hasSuffix:@".appex"]) pluginCount++;
+            }
+        }
+
+        BOOL isTrollStoreSystem = ([bundlePath hasPrefix:@"/var/containers/Bundle/"] ||
+                                   [bundlePath hasPrefix:@"/private/var/containers/Bundle/"]) &&
+                                  [appType isEqualToString:@"System"];
+
+        found[bid] = @{
+            @"bundleId": bid,
+            @"name": name,
+            @"applicationType": appType,
+            @"isWebBrowser": @(isWeb),
+            @"hasWebBrowserEntitlement": @(hasWebEnt),
+            @"pluginCount": @(pluginCount),
+            @"isTrollStoreSystemApp": @(isTrollStoreSystem)
+        };
+    }
+
+    NSArray<NSDictionary<NSString *, id> *> *all = [found allValues];
+    return [all sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        NSInteger rA = LBBrowserPriorityRank([a[@"bundleId"] lowercaseString]);
+        NSInteger rB = LBBrowserPriorityRank([b[@"bundleId"] lowercaseString]);
+        if (rA != rB) return rA < rB ? NSOrderedAscending : NSOrderedDescending;
+        return [a[@"name"] localizedCaseInsensitiveCompare:b[@"name"]];
+    }];
+}
+
+NSDictionary<NSString *, id> *LBBridgeSetDefaultBrowser(NSString *bundleIdentifier,
+                                                        BOOL allowTempUserRegistration) {
+    NSString *targetID = [bundleIdentifier stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (targetID.length == 0) {
+        return @{
+            @"ok": @NO,
+            @"targetBundleId": @"",
+            @"activeBundleId": LBBridgeCurrentDefaultBrowserBundleID(),
+            @"usedPass2": @NO,
+            @"detail": @"目标浏览器 Bundle ID 不能为空",
+            @"notes": @"empty_target"
+        };
+    }
+
+    LBEnsurePrivateFrameworksLoaded();
+    NSMutableArray<NSString *> *notes = [NSMutableArray array];
+    BOOL usedPass2 = NO;
+
+    // Pass 1: Direct CoreServices C SPI binding (zero-touch, never alters target app's PlugIns registration)
+    LBInvokeDefaultBrowserBindings(targetID, notes);
+    usleep(90000);
+    LBClearLocalLaunchServicesSchemaCaches();
+    NSString *active = LBBridgeCurrentDefaultBrowserBundleID();
+
+    // Pass 2: Plugin-safe temporary User registration ONLY if Pass 1 didn't take effect on a TrollStore System app
+    if (![active.lowercaseString isEqualToString:targetID.lowercaseString] &&
+        allowTempUserRegistration &&
+        ![targetID.lowercaseString isEqualToString:@"com.apple.mobilesafari"]) {
+        LBPrivateLSObject *ws = LBResolveDefaultWorkspace();
+        Class proxyCls = NSClassFromString(@"LSApplicationProxy");
+        id proxy = proxyCls ? LBSafeInvoke1Obj(proxyCls, @"applicationProxyForIdentifier:", targetID) : nil;
+        NSString *bundlePath = @"";
+        NSString *containerPath = @"";
+        NSString *appType = @"";
+
+        if (proxy) {
+            id bURL = LBSafeInvoke0(proxy, @"bundleURL");
+            if ([bURL isKindOfClass:[NSURL class]]) {
+                bundlePath = [[(NSURL *)bURL path] stringByResolvingSymlinksInPath] ?: @"";
+            }
+            id cURL = LBSafeInvoke0(proxy, @"dataContainerURL");
+            if ([cURL isKindOfClass:[NSURL class]]) {
+                containerPath = [(NSURL *)cURL path] ?: @"";
+            }
+            id tp = LBSafeInvoke0(proxy, @"applicationType");
+            if ([tp isKindOfClass:[NSString class]]) {
+                appType = (NSString *)tp;
+            }
+        }
+
+        BOOL isTrollBundle = ([bundlePath hasPrefix:@"/var/containers/Bundle/"] ||
+                              [bundlePath hasPrefix:@"/private/var/containers/Bundle/"]) &&
+                             [appType isEqualToString:@"System"];
+
+        if (isTrollBundle && ws && [ws respondsToSelector:@selector(registerApplicationDictionary:)]) {
+            BOOL pluginFail = NO;
+            NSDictionary *userDict = LBBuildTrollStoreRegistrationDictForBundle(bundlePath, containerPath, @"User", YES, notes, &pluginFail);
+            NSDictionary *sysDict = !pluginFail
+                ? LBBuildTrollStoreRegistrationDictForBundle(bundlePath, containerPath, @"System", NO, nil, &pluginFail)
+                : nil;
+
+            if (pluginFail) {
+                [notes addObject:@"p2Skip=pluginIncomplete"];
+            } else if (userDict && sysDict) {
+                usedPass2 = YES;
+                @try {
+                    if ([ws registerApplicationDictionary:userDict]) {
+                        [notes addObject:@"uReg=OK"];
+                        usleep(70000);
+                        LBClearLocalLaunchServicesSchemaCaches();
+                        LBInvokeDefaultBrowserBindings(targetID, notes);
+                        usleep(90000);
+                    } else {
+                        [notes addObject:@"uReg=FAIL"];
+                    }
+                } @catch (__unused NSException *ex) {
+                    [notes addObject:@"uReg=EX"];
+                } @finally {
+                    // Always restore System registration (including full _LSBundlePlugins) so TrollStore & Reynard Helper stay intact!
+                    @try {
+                        BOOL sOk = [ws registerApplicationDictionary:sysDict];
+                        [notes addObject:sOk ? @"sReg=OK" : @"sReg=FAIL"];
+                        usleep(60000);
+                        LBClearLocalLaunchServicesSchemaCaches();
+                        LBInvokeDefaultBrowserBindings(targetID, notes);
+                    } @catch (__unused NSException *ex) {
+                        [notes addObject:@"sReg=EX"];
+                    }
+                }
+                usleep(90000);
+                LBClearLocalLaunchServicesSchemaCaches();
+                active = LBBridgeCurrentDefaultBrowserBundleID();
+            }
+        }
+    }
+
+    BOOL matched = [active.lowercaseString isEqualToString:targetID.lowercaseString];
+    if (!matched) {
+        NSString *secHttps = LBReadSecurePrefsHTTPSHandler();
+        [notes addObject:[NSString stringWithFormat:@"secHttps=%@", secHttps]];
+    }
+    NSString *joinedNotes = [notes componentsJoinedByString:@", "];
+
+    NSString *detailMsg;
+    if (matched) {
+        if ([targetID.lowercaseString isEqualToString:@"com.apple.mobilesafari"]) {
+            detailMsg = @"已恢复系统原厂 Safari 为默认浏览器";
+        } else if ([targetID.lowercaseString isEqualToString:@"com.minh-ton.reynard"]) {
+            detailMsg = @"已成功将 Reynard（Gecko）设为系统全局默认浏览器（http / https 已接管）";
+        } else if ([targetID.lowercaseString isEqualToString:@"com.lili.jetbrowser"]) {
+            detailMsg = @"已成功将 JetBrowser 设为系统全局默认浏览器（http / https 已接管）";
+        } else {
+            detailMsg = [NSString stringWithFormat:@"已成功将 %@ 设为系统全局默认浏览器", targetID];
+        }
+    } else {
+        detailMsg = [NSString stringWithFormat:@"未生效，当前接管者：%@（诊断：%@）",
+                     (active.length > 0 ? active : @"未知"),
+                     (joinedNotes.length > 0 ? joinedNotes : @"无")];
+    }
+
+    return @{
+        @"ok": @(matched),
+        @"targetBundleId": targetID,
+        @"activeBundleId": active ?: @"",
+        @"usedPass2": @(usedPass2),
+        @"detail": detailMsg,
+        @"notes": joinedNotes ?: @""
+    };
+}
+

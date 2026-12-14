@@ -9,6 +9,20 @@
 	<key>com.apple.private.security.storage.Safari</key><true/>
 	<key>com.apple.private.MobileContainerManager.allowed</key><true/>
 	<key>com.apple.private.coreservices.canmaplsdatabase</key><true/>
+	<key>com.apple.lsapplicationworkspace.rebuildappdatabases</key><true/>
+	<key>com.apple.private.canModifyAppLinkPermissions</key><true/>
+	<key>com.apple.private.launchservices.changedefaulthandlers</key>
+	<array>
+		<string>*</string>
+		<string>http</string>
+		<string>https</string>
+		<string>public.html</string>
+		<string>public.xhtml</string>
+	</array>
+	<key>com.apple.private.launchservices.changeurlschemehandler</key><true/>
+	<key>com.apple.private.launchservices.suppresscustomschemeprompt</key><string>*</string>
+	<key>com.apple.private.coreservices.lsuseractivityd.LSAlwaysPick</key><true/>
+	<key>com.apple.springboard.opensensitiveurl</key><true/>
 	<key>com.apple.private.persona-mgmt</key><true/>
 	<key>com.apple.security.iokit-user-client-class</key>
 	<array>

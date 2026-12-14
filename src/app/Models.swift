@@ -55,6 +55,17 @@ struct InstalledAppItem: Identifiable, Hashable {
     var deepIgnored: Bool
 }
 
+struct InstalledBrowserItem: Identifiable, Hashable {
+    var id: String { bundleId }
+    let bundleId: String
+    let name: String
+    let applicationType: String
+    let isWebBrowser: Bool
+    let hasWebBrowserEntitlement: Bool
+    let pluginCount: Int
+    let isTrollStoreSystemApp: Bool
+}
+
 struct IOCFindingItem: Identifiable, Hashable {
     var id: String { path }
     let path: String
