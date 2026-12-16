@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
-  "updated_at_cst": "2026-12-15T09:59:24+08:00",
-  "date": "2026-12-15",
+  "updated_at_cst": "2026-12-16T10:26:09+08:00",
+  "date": "2026-12-16",
   "core_rules": 55,
-  "auto_synced_rules": 7377,
-  "total_standalone_rules": 7432,
-  "lpx_bytes": 294397,
+  "auto_synced_rules": 7818,
+  "total_standalone_rules": 7873,
+  "lpx_bytes": 309346,
   "sources": {
     "mvt": {
       "bundles": 19,
@@ -17,19 +17,19 @@
     },
     "scamsniffer": {
       "lookback_days": 14,
-      "latest_archive": "2026-12-07.json",
-      "raw_domains": 2141,
-      "rules": 2120
+      "latest_archive": "2026-12-08.json",
+      "raw_domains": 2565,
+      "rules": 2545
     },
     "openphish": {
-      "raw_domains": 255,
-      "rules": 254
+      "raw_domains": 273,
+      "rules": 270
     }
   },
   "sanitization": {
     "filtered_out": 12,
-    "dedup_skipped": 38,
-    "parent_collapsed": 27,
+    "dedup_skipped": 37,
+    "parent_collapsed": 29,
     "capped_dropped": 0
   }
 }
